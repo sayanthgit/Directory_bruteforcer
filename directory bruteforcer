@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+# dirbrute_dedup.sh
+# Run dirb and gobuster, normalize results, dedupe, and show common/unique entries.
+# Usage:
+#   ./dirbrute_dedup.sh -u https://example.com -w /path/to/wordlist.txt
+#
+# Requirements:
+#   - bash, grep, sed, awk, sort, comm
+#   - dirb (optional)
+#   - gobuster (optional)
+#
+# Outputs (created in cwd or --outdir):
+#   dirb_raw.txt, gobuster_raw.txt
+#   dirb_paths.txt, gobuster_paths.txt
+#   all_unique.txt, common.txt, only_dirb.txt, only_gobuster.txt
+
+set -euo pipefail
+
+# Defaults
+WORDLIST=""
+TARGET=""
+OUTDIR="results"
+TIMEOUT=60
+QUIET=0
+RUN_DIRB=1
+RUN_GOBUSTER=1
+
+show_help() {
+cat <<EOF
+Usage: $0 -u TARGET -w WORDLIST [options]
+
+Options:
+  -u TARGET        Target URL (include scheme) e.g. https://example.com
+  -w WORDLIST      Wordlist path (required)
+  -o OUTDIR        Output directory (default: results)
+  --no-dirb        Skip running dirb
+  --no-gobuster    Skip running gobuster
+  -q               Quiet mode (less console output)
+  -h               Show help
+EOF
+}
+
+# parse args
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -u) TARGET="$2"; shift 2;;
+    -w) WORDLIST="$2"; shift 2;;
+    -o) OUTDIR="$2"; shift 2;;
+    --no-dirb) RUN_DIRB=0; shift;;
+    --no-gobuster) RUN_GOBUSTER=0; shift;;
+    -q) QUIET=1; shift;;
+    -h) show_help; exit 0;;
+    *) ARGS+=("$1"); shift;;
+  esac
+done
+
+if [[ -z "$TARGET" || -z "$WORDLIST" ]]; then
+  echo "ERROR: TARGET and WORDLIST are required."
+  show_help
+  exit 2
+fi
+
+mkdir -p "$OUTDIR"
+DIRB_RAW="$OUTDIR/dirb_raw.txt"
+GOBUSTER_RAW="$OUTDIR/gobuster_raw.txt"
+DIRB_PATHS="$OUTDIR/dirb_paths.txt"
+GOBUSTER_PATHS="$OUTDIR/gobuster_paths.txt"
+ALL_UNIQUE="$OUTDIR/all_unique.txt"
+COMMON="$OUTDIR/common.txt"
+ONLY_DIRB="$OUTDIR/only_dirb.txt"
+ONLY_GOBUSTER="$OUTDIR/only_gobuster.txt"
+
+# helper: normalize a discovered line -> path starting with '/'
+# - removes scheme+host, query strings, trailing spaces
+# - ensure leading '/'
+normalize_path() {
+  local line="$1"
+  # remove URL scheme/host if present
+  # handle forms like:
+  #  - /admin (Status: 301)
+  #  - http(s)://example.com/admin (200)
+  #  - + /admin (CODE/size)  (dirb style)
+  #  - /admin (Status: 200) (gobuster style)
+  # Strategy: extract the first occurrence of " /something" or "http.../something"
+  # Then strip query string and trailing punctuation
+  # Use sed and awk for portability
+  local p
+  # try to extract substring that contains a slash followed by non-space characters
+  p=$(printf '%s\n' "$line" | sed -n 's/.*\(https\?:\/\/[^[:space:]]*\/[^[:space:]]*\).*/\1/p; s/.*\([[:space:]]\/[^[:space:]]*\).*/\1/p; s/.*\([^\ ]\/[^\ ]*\).*/\1/p' | head -n1 || true)
+  if [[ -z "$p" ]]; then
+    # fallback: try to get segments like "/admin"
+    p=$(printf '%s\n' "$line" | grep -oE '/[A-Za-z0-9._%/~-]+' | head -n1 || true)
+  fi
+  if [[ -z "$p" ]]; then
+    # last resort: return empty
+    printf '%s\n' ""
+    return
+  fi
+
+  # remove protocol+host if present
+  p=$(printf '%s\n' "$p" | sed -E 's#https?://[^/]+##I')
+  # strip query string and fragments
+  p=$(printf '%s\n' "$p" | sed -E 's#[\?/#].*$#&#' ) # placeholder no-op to keep structure
+
+  # Actually remove query string and fragment - keep path only
+  p=$(printf '%s\n' "$p" | sed -E 's#\?.*##; s#\#.*##')
+
+  # ensure starts with single '/'
+  if [[ "$p" != /* ]]; then
+    p="/$p"
+  fi
+
+  # remove trailing slashes except keep single '/'
+  if [[ "$p" != "/" ]]; then
+    p=$(printf '%s\n' "$p" | sed -E 's#/*$##')
+  fi
+
+  printf '%s\n' "$p"
+}
+
+# Run dirb
+if [[ $RUN_DIRB -eq 1 ]]; then
+  if command -v dirb >/dev/null 2>&1; then
+    [[ $QUIET -eq 0 ]] && echo "[*] Running dirb..."
+    # -S to disable recursive scan? keep default; save raw
+    # Use -r to disable recursive? dirb supports -r or -R depending on version; keep simple
+    # We redirect both stdout and stderr to raw file
+    # Note: choose -w (wordlist) via second argument as commonly used by dirb
+    dirb "$TARGET" "$WORDLIST" >"$DIRB_RAW" 2>&1 || true
+  else
+    echo "[!] dirb not found; skipping dirb run."
+    RUN_DIRB=0
+  fi
+fi
+
+# Run gobuster
+if [[ $RUN_GOBUSTER -eq 1 ]]; then
+  if command -v gobuster >/dev/null 2>&1; then
+    [[ $QUIET -eq 0 ]] && echo "[*] Running gobuster..."
+    # Example: gobuster dir -u TARGET -w WORDLIST -t 30 -q (quiet results)
+    # Use -s '200,204,301,302,307' default statuses accepted; adapt as needed
+    gobuster dir -u "$TARGET" -w "$WORDLIST" -t 25 -q >"$GOBUSTER_RAW" 2>&1 || true
+  else
+    echo "[!] gobuster not found; skipping gobuster run."
+    RUN_GOBUSTER=0
+  fi
+fi
+
+# If neither ran, error out
+if [[ $RUN_DIRB -eq 0 && $RUN_GOBUSTER -eq 0 ]]; then
+  echo "ERROR: Neither dirb nor gobuster ran. Install one or remove --no-* flags."
+  exit 3
+fi
+
+# Extract paths from dirb output
+if [[ $RUN_DIRB -eq 1 ]]; then
+  # dirb found lines often have: "+ http://example.com/admin (CODE/size)" or "+ /admin (CODE/size)"
+  # We'll extract anything that looks like a path or URL and normalize
+  >"$DIRB_PATHS"
+  while IFS= read -r line; do
+    p=$(normalize_path "$line")
+    if [[ -n "$p" ]]; then
+      printf '%s\n' "$p" >>"$DIRB_PATHS"
+    fi
+  done < <(grep -E "(\+ |Found:|==> )" "$DIRB_RAW" || true)
+
+  # As additional fallback, pull any /path tokens from raw
+  if [[ ! -s "$DIRB_PATHS" ]]; then
+    grep -oE '/[A-Za-z0-9._%/~-]+' "$DIRB_RAW" | sort -u >>"$DIRB_PATHS" || true
+  fi
+
+  sort -u "$DIRB_PATHS" -o "$DIRB_PATHS" || true
+  [[ $QUIET -eq 0 ]] && echo "[*] dirb discovered $(wc -l < "$DIRB_PATHS" || true) unique paths."
+fi
+
+# Extract paths from gobuster output
+if [[ $RUN_GOBUSTER -eq 1 ]]; then
+  >"$GOBUSTER_PATHS"
+  # gobuster prints lines like: /admin (Status: 301) or /index.html (Status: 200)
+  if [[ -s "$GOBUSTER_RAW" ]]; then
+    while IFS= read -r line; do
+      p=$(normalize_path "$line")
+      if [[ -n "$p" ]]; then
+        printf '%s\n' "$p" >>"$GOBUSTER_PATHS"
+      fi
+    done < "$GOBUSTER_RAW"
+  fi
+
+  # fallback: any /path tokens
+  if [[ ! -s "$GOBUSTER_PATHS" ]]; then
+    grep -oE '/[A-Za-z0-9._%/~-]+' "$GOBUSTER_RAW" | sort -u >>"$GOBUSTER_PATHS" || true
+  fi
+
+  sort -u "$GOBUSTER_PATHS" -o "$GOBUSTER_PATHS" || true
+  [[ $QUIET -eq 0 ]] && echo "[*] gobuster discovered $(wc -l < "$GOBUSTER_PATHS" || true) unique paths."
+fi
+
+# Merge and dedupe
+> "$ALL_UNIQUE"
+if [[ -s "$DIRB_PATHS" && -s "$GOBUSTER_PATHS" ]]; then
+  cat "$DIRB_PATHS" "$GOBUSTER_PATHS" | sort -u > "$ALL_UNIQUE"
+elif [[ -s "$DIRB_PATHS" ]]; then
+  cp "$DIRB_PATHS" "$ALL_UNIQUE"
+elif [[ -s "$GOBUSTER_PATHS" ]]; then
+  cp "$GOBUSTER_PATHS" "$ALL_UNIQUE"
+fi
+
+[[ $QUIET -eq 0 ]] && echo "[*] Total unique paths: $(wc -l < "$ALL_UNIQUE" || true)"
+
+# produce common and unique files using comm (requires sorted files)
+# create consistent sorted temp files
+TMP_DIRB="$OUTDIR/_tmp_dirb_sorted.txt"
+TMP_GOBUSTER="$OUTDIR/_tmp_gob_sorted.txt"
+: > "$TMP_DIRB"
+: > "$TMP_GOBUSTER"
+if [[ -s "$DIRB_PATHS" ]]; then sort "$DIRB_PATHS" -o "$TMP_DIRB"; fi
+if [[ -s "$GOBUSTER_PATHS" ]]; then sort "$GOBUSTER_PATHS" -o "$TMP_GOBUSTER"; fi
+
+# comm output:
+#   col1: lines only in file1
+#   col2: lines only in file2
+#   col3: lines in both
+if [[ -s "$TMP_DIRB" && -s "$TMP_GOBUSTER" ]]; then
+  comm -12 "$TMP_DIRB" "$TMP_GOBUSTER" > "$COMMON"      # lines in both
+  comm -23 "$TMP_DIRB" "$TMP_GOBUSTER" > "$ONLY_DIRB"   # in dirb only
+  comm -13 "$TMP_DIRB" "$TMP_GOBUSTER" > "$ONLY_GOBUSTER" # in gobuster only
+else
+  # if only one exists, populate unique appropriately
+  if [[ -s "$TMP_DIRB" ]]; then
+    cp "$TMP_DIRB" "$ONLY_DIRB"
+    : > "$COMMON"
+    : > "$ONLY_GOBUSTER"
+  fi
+  if [[ -s "$TMP_GOBUSTER" ]]; then
+    cp "$TMP_GOBUSTER" "$ONLY_GOBUSTER"
+    : > "$COMMON"
+    : > "$ONLY_DIRB"
+  fi
+fi
+
+# print summary
+if [[ $QUIET -eq 0 ]]; then
+  echo "Results saved to: $OUTDIR/"
+  [[ -s "$COMMON" ]] && echo "  common paths..........: $(wc -l < "$COMMON")" || echo "  common paths..........: 0"
+  [[ -s "$ONLY_DIRB" ]] && echo "  only_dirb.............: $(wc -l < "$ONLY_DIRB")" || echo "  only_dirb.............: 0"
+  [[ -s "$ONLY_GOBUSTER" ]] && echo "  only_gobuster.........: $(wc -l < "$ONLY_GOBUSTER")" || echo "  only_gobuster.........: 0"
+  [[ -s "$ALL_UNIQUE" ]] && echo "  all_unique.txt........: $(wc -l < "$ALL_UNIQUE")" || echo "  all_unique.txt........: 0"
+fi
+
+# cleanup temp files
+rm -f "$TMP_DIRB" "$TMP_GOBUSTER"
+
+exit 0
